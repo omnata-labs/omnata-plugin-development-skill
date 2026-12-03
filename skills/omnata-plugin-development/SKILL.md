@@ -219,7 +219,7 @@ After completing all procedures, proceed to Step 6 (Connection handoff).
      - `APPLY_RECORD_BATCH` -- For the "batched_rest" outbound style. See [references/plugin-objects/APPLY_RECORD_BATCH.md](references/plugin-objects/APPLY_RECORD_BATCH.md) for details on expected parameters, return values, and handler implementation.
 
 Note: During initial implementation, the ideal order is to implement connection creation procedures (CONNECTION_FORM, NETWORK_ADDRESSES, CONNECTION_TEST) first, and test CONNECTION_FORM and NETWORK_ADDRESSES via direct invocation. Then have the user test CONNECTION_TEST via the plugin builder UI, creating a connection.
-After this, the sync-related procedures can be implemented and tested, using the connection created in the previous step.
+After this, the sync-related procedures can be implemented and tested, using the connection created in the previous step. Test them through the `API.INTERACTIVE_PLUGIN_*` wrappers (see Step 5), not by calling the draft objects directly.
 
 2. **Fetch external docs** if needed -- use the plugin's `docs_url` from Step 1 to understand the target system's API:
    ```
@@ -352,10 +352,17 @@ in the published versions database. Write code into the draft only, using plain 
    secrets of every active connection of the plugin to every procedure and Python/Java function in
    that version's schema. So code changed directly is bound again the next time the engine uses it.
    The secrets always stay in the plugin's home schema in the published versions database. The draft
-   and every version schema reach them through this binding. Consequence: if you `CALL` a procedure directly that reads
-   connection secrets or makes outbound calls, it may fail with "Secret ... not found" or a network
-   error until the engine has rebound it. Test such procedures through the engine (the plugin
-   builder UI / connection wizard, or `RUN_SYNC`) rather than by direct invocation.
+   and every version schema reach them through this binding.
+
+   **Consequence: never `CALL` a draft or version object directly once it uses secrets or external
+   access.** Snowflake resolves bound secrets when the statement is compiled, using the caller's
+   privileges. The secrets are in a schema only the application can see, so a direct call from any
+   account role (including ACCOUNTADMIN) fails with `Secret '...' does not exist or not authorized`,
+   even straight after a successful rebind (e.g. `PREPARE_PLUGIN_BUILDER_VERSION` returning
+   `success = true`). This isn't a binding failure. Call the object through the matching
+   `OMNATA_SYNC_ENGINE.API.INTERACTIVE_PLUGIN_<NAME>` wrapper instead (see Step 5). The wrapper
+   runs the rebind and all runtime checks, then makes the call as the application, so the secrets
+   and EAIs resolve.
 
 5. **Record that the object has been authored**, so the plugin builder UI shows it as created:
    ```sql
@@ -392,6 +399,72 @@ Only publish with the user's agreement. Further changes go into the same draft, 
 **Actions:**
 
 Check the Testing section in the procedure reference doc for specific validation steps.
+
+#### Calling plugin objects through the INTERACTIVE_PLUGIN_* wrappers
+
+Use the `OMNATA_SYNC_ENGINE.API.INTERACTIVE_PLUGIN_<NAME>` procedures to call any standard plugin
+object outside a sync, with the connection's secrets and EAIs bound. Do this for everything except
+objects that make no outbound calls and read no secrets (typically CONNECTION_FORM and
+NETWORK_ADDRESSES before a connection exists), which can still be called directly.
+
+There is one wrapper per standard object:
+
+| Wrapper | Wraps | Returns |
+|---|---|---|
+| `INTERACTIVE_PLUGIN_CONNECTION_FORM` | `CONNECTION_FORM` | same as the wrapped proc |
+| `INTERACTIVE_PLUGIN_NETWORK_ADDRESSES` | `NETWORK_ADDRESSES` | same as the wrapped proc |
+| `INTERACTIVE_PLUGIN_CONNECTION_TEST` | `CONNECTION_TEST` | same as the wrapped proc |
+| `INTERACTIVE_PLUGIN_INBOUND_SYNC_PARAMETERS` | `INBOUND_SYNC_PARAMETERS` | same as the wrapped proc |
+| `INTERACTIVE_PLUGIN_LIST_STREAMS` | `LIST_STREAMS` | same as the wrapped proc |
+| `INTERACTIVE_PLUGIN_SYNC_INBOUND` | `SYNC_INBOUND` | same as the wrapped proc |
+| `INTERACTIVE_PLUGIN_OUTBOUND_SYNC_PARAMETERS` | `OUTBOUND_SYNC_PARAMETERS` | same as the wrapped proc |
+| `INTERACTIVE_PLUGIN_FETCH_RECORD_PAGE` | `FETCH_RECORD_PAGE` (UDTF) | a procedure returning the same `TABLE(...)` |
+| `INTERACTIVE_PLUGIN_APPLY_RECORD_BATCH` | `APPLY_RECORD_BATCH` (UDTF) | a procedure returning the same `TABLE(...)` |
+
+**Signature:** `(PLUGIN_FQN VARCHAR, PLUGIN_VERSION VARCHAR, <the wrapped object's own arguments, in order>)`.
+The wrapped arguments are exactly the ones in the object's reference doc
+(`references/plugin-objects/<NAME>.md`). To confirm them on the installation:
+```sql
+SHOW PROCEDURES LIKE 'INTERACTIVE_PLUGIN_%' IN SCHEMA OMNATA_SYNC_ENGINE.API;
+```
+
+**`PLUGIN_VERSION`** chooses what runs:
+- `'draft'` -- the draft in `<development database>.<SCHEMA>`. This is what you want while developing.
+- `'latest'` -- the latest published version (rejected if nothing has been published yet).
+- `'<n>'`, e.g. `'3'` -- published version *n* (rejected if it doesn't exist).
+- `NULL` -- the default a new sync would use: the latest published version, or the draft if
+  nothing is published.
+
+**What the wrapper does on every call:** it resolves the version, then runs the same checks a sync
+run does: role ownership, the published-version lock, `EXECUTE AS OWNER`, and the rebind of EAIs and
+secrets (`PLUGIN_INTERNAL_CONFIGURE_APIS`). Then it calls the object as the application. There's no
+need to call `PREPARE_PLUGIN_BUILDER_VERSION` first. If a check fails (for example, a draft object
+owned by the wrong role, or a caller's rights procedure), fix the draft as the error says.
+
+Examples:
+```sql
+-- LIST_STREAMS against the draft
+CALL OMNATA_SYNC_ENGINE.API.INTERACTIVE_PLUGIN_LIST_STREAMS(
+    '<PLUGIN_FQN>', 'draft', <LIST_STREAMS arguments per references/plugin-objects/LIST_STREAMS.md>);
+
+-- FETCH_RECORD_PAGE against the draft: a CALL, not TABLE(...); read the rows with RESULT_SCAN
+CALL OMNATA_SYNC_ENGINE.API.INTERACTIVE_PLUGIN_FETCH_RECORD_PAGE(
+    '<PLUGIN_FQN>', 'draft', <FETCH_RECORD_PAGE arguments per references/plugin-objects/FETCH_RECORD_PAGE.md>);
+SELECT * FROM TABLE(RESULT_SCAN(LAST_QUERY_ID()));
+```
+
+Notes:
+- Only **interactive** (locally developed) plugins are supported. Any other plugin, or an unknown
+  FQN, is rejected.
+- **Errors:** wrappers returning OBJECT/VARIANT return `{"success": false, "error": ...}`, the same
+  shape the plugin runtime uses. The FETCH_RECORD_PAGE and APPLY_RECORD_BATCH wrappers raise the
+  error instead.
+- `NULL` arguments are passed through as typed nulls, so you can pass `NULL` for optional arguments.
+- **Who can call them:** the `OMNATA_ADMINISTRATOR` and `PLUGIN_DEVELOPER` application roles. Note
+  that this lets those roles run published-version code with the connection's secrets outside a sync.
+- The wrappers are in sync engine releases that include support ticket #7601 (merged into `dev` on
+  2026-12-03). If `SHOW PROCEDURES LIKE 'INTERACTIVE_PLUGIN_%'` returns nothing, the installation
+  hasn't been upgraded yet. Fall back to testing through the Omnata UI or `RUN_SYNC` (Step 7).
 
 If errors occur:
 - Read the error message from `{"success": false, "error": ...}`
@@ -479,7 +552,7 @@ CALL OMNATA_SYNC_ENGINE.API.CONFIGURE_OMNATA_INBOUND_SYNC(
 ```
 
 Notes:
-- `STREAM_NAMES`: invoke the plugin's LIST_STREAMS procedure to get available streams, then include all of them (or ask the user if in step-by-step mode).
+- `STREAM_NAMES`: call LIST_STREAMS through `API.INTERACTIVE_PLUGIN_LIST_STREAMS` (Step 5) to get the available streams, then include all of them (or ask the user if in step-by-step mode).
 - `SYNC_STRATEGY`: `'auto'` lets the engine choose based on what each stream supports.
 - `SYNC_SCHEDULE`: manual mode with a 60-minute time limit for development.
 - This procedure is idempotent. Re-calling with the same `SYNC_SLUG` updates the existing sync.
@@ -588,6 +661,7 @@ Wait for the user to confirm they made a change.
 - Read `INBOUND_GLOBAL_ERROR_BY_STREAM` for per-stream errors.
 - If the `omnata-sync-administration-skill` is available, load its `references/error-knowledge-base.md` to classify the error by origin (Snowflake-side, endpoint-side, platform-level).
 - Identify which procedure is likely at fault based on the error (e.g., auth errors point to CONNECTION_TEST, stream errors point to FETCH_RECORD_PAGE).
+- To reproduce a single page in isolation, call `API.INTERACTIVE_PLUGIN_FETCH_RECORD_PAGE` (Step 5) with the failing stream's arguments. This is much faster than a full sync run.
 
 **6. Fix the code:**
 
@@ -643,13 +717,27 @@ A deployed and tested Omnata plugin, optionally with a working end-to-end test s
    - It is `EXECUTE AS OWNER`
    - The sync/branch runs the draft version (syncs normally run the latest published version)
 
-6. **"Secret ... not found" or network errors when calling a procedure directly** -- the object was
-   created/altered after the engine last bound it. Test via the engine (UI or `RUN_SYNC`), which
-   rebinds before each call.
+6. **"Secret ... does not exist or not authorized", "Secret ... not found" or network errors when
+   calling a procedure directly** -- expected for any direct call to an object that has secrets
+   bound. The secrets live in the application-owned home schema and are resolved with the caller's
+   privileges at compile time. A successful `PREPARE_PLUGIN_BUILDER_VERSION` doesn't change this.
+   Call it through `OMNATA_SYNC_ENGINE.API.INTERACTIVE_PLUGIN_<NAME>('<PLUGIN_FQN>', 'draft', ...)`
+   instead (Step 5), which rebinds and calls as the application. Or test via the Omnata UI or
+   `RUN_SYNC`.
 
 7. **"... is published and locked" / ownership errors** -- you tried to change a published version.
    Write to the draft in the development database instead. If the draft is missing, recreate it with
    `CREATE_PLUGIN_DRAFT_FROM_VERSION`.
+
+8. **`INTERACTIVE_PLUGIN_*` wrapper rejects the call** -- read the error:
+   - `'latest'` / `'<n>'` rejected: nothing is published yet, or that version doesn't exist. Use
+     `'draft'`, or check `LIST_PLUGIN_VERSIONS`.
+   - Plugin not interactive / not found: the wrappers only support locally developed plugins. Check
+     the `FQN` in `DATA_VIEWS.PLUGIN`.
+   - Ownership / `EXECUTE AS` / argument count errors: fix the draft object (Step 4, action 3) so it
+     matches the reference doc signature.
+   - The wrapper doesn't exist: the sync engine predates the wrappers. Upgrade it, or test via the
+     Omnata UI or `RUN_SYNC`.
 
 3. **Decorator errors** -- Ensure `omnata-plugin-runtime` is included in the packages JSON
 
@@ -667,5 +755,6 @@ A deployed and tested Omnata plugin, optionally with a working end-to-end test s
 - Create procedures and functions directly (`CREATE OR ALTER`) in the plugin's **draft schema**, `<development database>.<SCHEMA>`, using the database name from the `plugin_development` app setting. Never write to a published version.
 - Every stored procedure must be `EXECUTE AS OWNER`; the engine refuses to run a version that contains a caller's rights procedure.
 - Do not attach external access integrations or secrets yourself; the engine rebinds them before each call into a version.
+- To call a plugin object outside a sync, use `OMNATA_SYNC_ENGINE.API.INTERACTIVE_PLUGIN_<NAME>(PLUGIN_FQN, PLUGIN_VERSION, <object args>)`, not the draft or version object directly.
 - The `omnata-plugin-runtime` package is available from PyPi.
 - Existing procedures for other plugins can be a useful reference point, but if at any point they clash with this skill's reference docs, the reference docs take precedence. The engine will call the procedure with the documented signature, and the procedure must return the documented shape.
